@@ -199,6 +199,68 @@ function solvePuzzle(W, H, rows, cols, seedText) {
     return null;
   }
 
+  // Simulated-annealing repair from a near-valid grid (0/1). Single flips
+  // alone stall in local minima (fixing one line breaks another), so uphill
+  // moves are accepted with probability exp(-delta/T) while T cools; that
+  // is what lets a near-miss close. Deterministic (seeded PRNG).
+  function localSearch(start, seed) {
+    const g = start.slice();
+    const rnd = mulberry32(seed);
+    function lineOk(clues, get, n) {
+      let j = 0, run = 0;
+      for (let i = 0; i < n; i++) {
+        if (get(i)) run++;
+        else if (run) { if (j >= clues.length || clues[j] !== run) return false; j++; run = 0; }
+      }
+      if (run) { if (j >= clues.length || clues[j] !== run) return false; j++; }
+      return j === clues.length;
+    }
+    function rowBad(y) { return lineOk(rows[y], (i) => g[y * W + i], W) ? 0 : 1; }
+    function colBad(x) { return lineOk(cols[x], (i) => g[i * W + x], H) ? 0 : 1; }
+    function totalBad() {
+      let v = 0;
+      for (let y = 0; y < H; y++) v += rowBad(y);
+      for (let x = 0; x < W; x++) v += colBad(x);
+      return v;
+    }
+    let bad = totalBad();
+    if (bad === 0) return g;
+    // Violated lines, maintained incrementally: a flip only changes its own
+    // row and column, so only those two lines can change status.
+    const badR = [], badC = [];
+    const inR = new Uint8Array(H), inC = new Uint8Array(W);
+    for (let y = 0; y < H; y++) if (rowBad(y)) { badR.push(y); inR[y] = 1; }
+    for (let x = 0; x < W; x++) if (colBad(x)) { badC.push(x); inC[x] = 1; }
+    function syncLine(y, x) {
+      const rb = rowBad(y), cb = colBad(x);
+      if (rb && !inR[y]) { badR.push(y); inR[y] = 1; }
+      if (!rb && inR[y]) { badR.splice(badR.indexOf(y), 1); inR[y] = 0; }
+      if (cb && !inC[x]) { badC.push(x); inC[x] = 1; }
+      if (!cb && inC[x]) { badC.splice(badC.indexOf(x), 1); inC[x] = 0; }
+    }
+    for (let step = 0; step < LS_STEPS && badR.length + badC.length > 0; step++) {
+      const T = 1.2 * Math.pow(0.9995, step);
+      let y, x;
+      if (badR.length && (badC.length === 0 || rnd() < 0.5)) {
+        y = badR[Math.floor(rnd() * badR.length)];
+        x = Math.floor(rnd() * W);
+      } else {
+        x = badC[Math.floor(rnd() * badC.length)];
+        y = Math.floor(rnd() * H);
+      }
+      const idx = y * W + x;
+      const cur = rowBad(y) + colBad(x);
+      g[idx] ^= 1;
+      const d = rowBad(y) + colBad(x) - cur;
+      if (d <= 0 || rnd() < Math.exp(-d / T)) {
+        syncLine(y, x);
+      } else {
+        g[idx] ^= 1; // reject
+      }
+    }
+    return badR.length + badC.length === 0 ? g : null;
+  }
+
   // Relaxed Reflect Reflect: project the beliefs onto the columns, reflect
   // through them, project the reflection onto the rows, and move the beliefs
   // by the difference. Converges when the row and column projections agree
@@ -254,18 +316,46 @@ function solvePuzzle(W, H, rows, cols, seedText) {
     }
     if (process.env.DEBUG) console.error('  dnc restart ' + rs + ': best disagreement ' + r.bad);
   }
-  // Finish from the best candidate: fix every cell the two projections
-  // agree on, propagate, then DFS the small remainder. If the agreed set
-  // contradicts, fall through to plain guided DFS.
+  // Finish from the best candidate: the cells where the two projections
+  // disagree are the only uncertain ones, so enumerate their assignments
+  // over the column-valid base and keep the first fully valid grid. Exact
+  // and cheap while the disagreement set is small.
+  function disagreeSearch(best) {
+    const D = [];
+    for (let i = 0; i < W * H; i++) if (best.pR[i] !== best.pC[i]) D.push(i);
+    if (D.length > 16) return null;
+    function lineOk(clues, get, n) {
+      let j = 0, run = 0;
+      for (let i = 0; i < n; i++) {
+        if (get(i)) run++;
+        else if (run) { if (j >= clues.length || clues[j] !== run) return false; j++; run = 0; }
+      }
+      if (run) { if (j >= clues.length || clues[j] !== run) return false; j++; }
+      return j === clues.length;
+    }
+    function isValid(g) {
+      for (let y = 0; y < H; y++) if (!lineOk(rows[y], (i) => g[y * W + i], W)) return false;
+      for (let x = 0; x < W; x++) if (!lineOk(cols[x], (i) => g[i * W + x], H)) return false;
+      return true;
+    }
+    const total = 1 << D.length;
+    for (let m = 0; m < total; m++) {
+      const g = best.pC.slice();
+      for (let k = 0; k < D.length; k++) g[D[k]] = (m >> k) & 1;
+      if (isValid(g)) return g;
+    }
+    return null;
+  }
+
+  // Finish from the best candidate: min-conflicts repair of its few
+  // violated lines (hard-fixing the agreed cells contradicts, so repair
+  // instead). Try both projections as starts.
   if (bestFix) {
-    const g2 = g.slice();
-    for (let i = 0; i < W * H; i++)
-      if (bestFix.pR[i] === bestFix.pC[i]) g2[i] = bestFix.pR[i] ? 1 : 2;
-    if (propagate(g2, ALL_R, ALL_C)) {
-      if (pickBranch(g2) < 0) return g2;
-      const b2 = { n: NODE_BUDGET };
-      const r2 = dfs(g2, b2, 0, guide);
-      if (r2) return r2;
+    const ds = disagreeSearch(bestFix);
+    if (ds) return ds;
+    for (const start of [bestFix.pC, bestFix.pR]) {
+      const ls = localSearch(start, baseSeed + 104729);
+      if (ls) return ls;
     }
   }
   const budget = { n: NODE_BUDGET };
@@ -273,11 +363,12 @@ function solvePuzzle(W, H, rows, cols, seedText) {
   return r || g;
 }
 
-const NODE_BUDGET = 20000;
-const DNC_ITER = 1500;
+const NODE_BUDGET = 500;
+const DNC_ITER = 1000;
 const DNC_BETA = 0.15;
 const DNC_STALL = 300;
 const DNC_RESTARTS = 2;
+const LS_STEPS = 5000;
 
 // ---- driver ----
 for (const id of readdirSync(I).sort()) {
