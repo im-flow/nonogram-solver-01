@@ -19,34 +19,48 @@ seconds, using only the Node standard library.
    and columns until a fixed point. On the dense random puzzles in this
    bounty, propagation alone leaves almost everything unknown, so it is
    only the first step.
-3. **Relaxed Reflect Reflect (RRR).** The main engine. Beliefs are
-   projected onto the column constraints, reflected through them,
-   projected onto the rows, and moved by the difference (β = 0.15).
-   Converges when the row and column projections agree everywhere, which
-   is exactly a grid satisfying every clue. Plain averaging stalls on
-   these puzzles; the reflections are what make it move. Two restarts
-   with different deterministic seeds, early stop on a plateau.
-4. **Finishing.** From the best RRR candidate: exact enumeration over
-   the cells where the two projections disagree (cheap while that set is
-   small), then a simulated-annealing repair (uphill moves accepted with
-   probability exp(−Δ/T) while T cools), then a guided bounded DFS as a
-   last resort.
+3. **Belief propagation (BP).** The main engine. Rows and columns are
+   factors in a factor graph; messages are log-odds passed between them.
+   Each factor's message is the sum-product marginal of its line: a
+   forward-backward pass over the line automaton (each pass normalized
+   per position, so the fill/empty ratio needs no logs) gives, for every
+   cell, the probability it is filled given the line's clues and the
+   messages from the other direction. Messages are damped (0.5) and
+   clamped, and the loop stops when the largest change is small. The
+   result is a calibrated belief per cell — unlike the hard projections
+   of the previous version, a belief this strong is usually right, and
+   the search below can backtrack the ones that are not.
+4. **Belief-ordered DFS.** The exact finisher. It branches on the unknown
+   cell with the most extreme belief (|log-odds| largest) and tries the
+   believed value first, propagating after each choice. Branching on the
+   most confident cell keeps the search on the likely-correct path, and
+   backtracking undoes the guesses that contradict. Bounded by a node
+   count (100,000 per puzzle), never by the clock.
+5. **RRR fallback.** If the BP-DFS does not close a puzzle, the previous
+   engine runs as a safety net: Relaxed Reflect Reflect (β = 0.15),
+   then exact enumeration over the disagreement cells, a
+   simulated-annealing repair, and a guided bounded DFS.
 
-Everything is deterministic: seeded PRNGs, node-count budgets, no clock,
-no `Math.random`. Two runs produce byte-identical output.
+Everything is deterministic: the BP beliefs are a pure function of the
+puzzle, the DFS order is fixed by them, and every search is bounded by
+node counts — no clock, no `Math.random`. Two runs produce byte-identical
+output.
 
 ## Local result
 
-Practice set: **700,000 / 1,000,000** — solves i001–i007 (all 1000/1000),
-i008–i010 unsolved. Both executions ~34 s of the 60 s wall budget, which
-leaves headroom for the server sandbox on the unseen final set.
-Graded with `makefun grade-local --driver process`.
+Practice set: **1,000,000 / 1,000,000** — solves all 10 puzzles
+(i001–i010, each 1000/1000), verified by the kit's sealed checker.
+Whole set runs in ~5 s of the 60 s wall budget, deterministic
+(byte-identical across runs). Entry size 26,488 bytes / 5 files, no
+flags, ranked and prize-eligible. Graded with
+`makefun grade-local --driver process` (re-graded after raising the
+DFS budget to 100,000 nodes per puzzle; same 1,000,000).
 
-Known limitation: the three largest puzzles (60–70 per side) stall the
-RRR at a handful of disagreements, and neither the disagreement
-enumeration nor the annealing repair closes them yet — the agreed cells
-can be wrong, so fixing only the disagreements is not enough. That is
-the next improvement to make.
+Why v4 beats v3 (700,000): v3's RRR stalled on the three 60–70 puzzles
+at a handful of disagreements, and its finisher could not close them
+because even cells both projections agreed on can be wrong. v4 does not
+trust agreements — it uses calibrated BP beliefs only to order an exact
+search that backtracks, so a wrong belief costs a branch, not the puzzle.
 
 ## Run
 
